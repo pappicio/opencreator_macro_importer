@@ -46,7 +46,12 @@ stop() {
 case "${1:-start}" in
     start) start ;;
     stop) stop ;;
-    restart) stop; start ;;
+    restart)
+        [ -d /usr/data/fluidd ] && : > /tmp/opencreator-macro-importer-force-fluidd
+        [ -d /usr/data/mainsail ] && : > /tmp/opencreator-macro-importer-force-mainsail
+        stop
+        start
+        ;;
     status)
         if is_running; then
             echo "RUNNING (PID $(cat "$PID_FILE"))"
