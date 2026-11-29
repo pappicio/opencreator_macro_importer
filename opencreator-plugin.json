@@ -1,9 +1,10 @@
 {
   "id": "opencreator-macro-importer",
   "name": "OpenCreator Macro Importer",
-  "version": "1.0.1",
+  "version": "1.0.2",
   "description": "Monitors Fluidd macros.json and imports changed macros into installed Fluidd and/or Mainsail interfaces.",
   "author": "pappicio",
+  "repository": "https://github.com/pappicio/opencreator_macro_importer",
   "scripts": {
     "install": "install.sh",
     "update": "update.sh",
