@@ -6,7 +6,7 @@ STARTUP_DIR="/usr/data/opencreator/startup/scripts"
 TARGET="$STARTUP_DIR/001-opencreator-macro-importer.sh"
 
 mkdir -p "$STARTUP_DIR" "$PLUGIN_DIR/data"
-chmod 755 "$PLUGIN_DIR/scripts/monitor.sh" "$PLUGIN_DIR/scripts/daemon.sh"
+chmod 755 "$PLUGIN_DIR/scripts/monitor.sh" "$PLUGIN_DIR/bin/macro-importer" 2>/dev/null || true
 cat > "$TARGET" <<EOF
 #!/bin/sh
 # OPENCREATOR_MACRO_IMPORTER_STARTUP

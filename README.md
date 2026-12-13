@@ -77,7 +77,7 @@ The plugin requires:
 
 - FlashForge Creator 5.
 - OpenCreator.
-- Python runtime at `/usr/data/python-hf/bin/python3`.
+- Nothing else: the importer is a native static binary (`bin/macro-importer`), no Python needed.
 - Moonraker accessible at `http://localhost:7125`.
 - Moonraker operating in SOC mode for local API communication.
 - At least one supported interface installed.
@@ -387,7 +387,7 @@ Examples:
 | Situation | Behavior |
 |---|---|
 | Source file missing | Waits and retries |
-| Python runtime unavailable | Logs the problem and retries |
+| Native binary missing | `monitor.sh start` reports it and does not start |
 | Source changes during snapshot | Discards the snapshot and retries |
 | Moonraker unavailable | Import fails; previous baseline is preserved |
 | Destination import fails | Previous baseline is preserved |
@@ -433,7 +433,7 @@ sh /usr/data/opencreator/plugins/opencreator-macro-importer/scripts/monitor.sh r
 ### Check Moonraker connectivity
 
 ```sh
-/usr/data/python-hf/bin/python3 -c "import urllib.request; print(urllib.request.urlopen('http://localhost:7125/printer/objects/list', timeout=8).status)"
+curl -s -o /dev/null -w "%{http_code}\n" http://localhost:7125/printer/objects/list
 ```
 
 A successful connection should return HTTP status `200`.
@@ -452,10 +452,12 @@ opencreator-macro-importer/
 +-- uninstall.sh
 ¦
 +-- src/
-¦   +-- import_macros.py
+¦   +-- macro_importer.c
+¦
++-- bin/
+¦   +-- macro-importer
 ¦
 +-- scripts/
-¦   +-- daemon.sh
 ¦   +-- monitor.sh
 ¦
 +-- data/
@@ -487,3 +489,16 @@ OpenCreator Macro Importer follows a few important principles:
 **Plugin:** OpenCreator Macro Importer
 **Platform:** FlashForge Creator 5 / OpenCreator
 **Supported interfaces:** Fluidd and Mainsail
+
+## Native build (1.1.0)
+
+The importer and the monitor loop were ported from Python/shell to one C program, `bin/macro-importer`
+(`macro-importer daemon`, or `macro-importer import <macros.json> fluidd|mainsail`). Same sources, state files,
+backups and force files as before. Differences:
+
+- The `C5_DRYER_*` macros of `printer.dryer.cfg` are now really added to "VDS Macros" (the old regex had doubled backslashes and never matched).
+- Backup files end with a real newline.
+- "Source macros.json not found" is logged once, not every 10 s.
+
+Build for the printer: `make mips TC=/path/to/mips-xburst2-linux-toolchain-r6.0.0` (writes the committed `bin/macro-importer`).
+Host tests (fake Moonraker, compares with the original Python): `make test`. `tests/import_macros.py` is the old script, kept as the reference.

@@ -2,7 +2,7 @@
 set -eu
 
 PLUGIN_DIR=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
-DAEMON="$PLUGIN_DIR/scripts/daemon.sh"
+BIN="$PLUGIN_DIR/bin/macro-importer"
 PID_FILE="/tmp/opencreator-macro-importer.pid"
 LOG_FILE="/tmp/opencreator-macro-importer.log"
 START_LOCK="/tmp/opencreator-macro-importer-start.lock"
@@ -23,8 +23,13 @@ start() {
         echo "OpenCreator Macro Importer startup is already in progress."
         return 0
     fi
-    nohup sh "$DAEMON" >> "$LOG_FILE" 2>&1 </dev/null &
-    rm -rf "$START_LOCK"
+    if [ ! -x "$BIN" ]; then
+        rmdir "$START_LOCK" 2>/dev/null || true
+        echo "Native binary missing: $BIN (build it with: make mips TC=<toolchain>)" >&2
+        return 1
+    fi
+    nohup "$BIN" daemon >> "$LOG_FILE" 2>&1 </dev/null &
+    rmdir "$START_LOCK" 2>/dev/null || true
     echo "OpenCreator Macro Importer monitor started."
 }
 
