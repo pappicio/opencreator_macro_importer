@@ -37,9 +37,12 @@ rebuild refills the automatic groups from scratch. Every write is preceded by a 
 
     cd /usr/data/opencreator/plugins/opencreator-macro-importer
     ./bin/macro-importer plan          # show the groups, write nothing
-    sh scripts/monitor.sh status
-    sh scripts/monitor.sh restart      # forced rebuild of the automatic groups
-    tail -n 50 /tmp/opencreator-macro-importer.log
+    sh scripts/force.sh                # forced rebuild of the automatic groups
+    oc-plugin status opencreator-macro-importer
+    oc-plugin logs opencreator-macro-importer
+
+It is started and supervised by `oc-plugin`. The boot script of the versions before 1.2.1
+(`startup/scripts/001-opencreator-macro-importer.sh`) is removed automatically.
 
 ## Paths
 

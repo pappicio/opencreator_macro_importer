@@ -1,13 +1,20 @@
 {
   "id": "opencreator-macro-importer",
   "name": "OpenCreator Macro Importer",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Groups the Klipper macros in Fluidd and/or Mainsail by category, when Klipper restarts or macros.json changes. Keeps your own changes.",
   "author": "pappicio",
   "repository": "https://github.com/pappicio/opencreator_macro_importer",
+  "startup": [
+    {
+      "name": "importer",
+      "exec": "scripts/start.sh",
+      "type": "service"
+    }
+  ],
   "scripts": {
     "install": "install.sh",
-    "update": "update.sh",
+    "update": "install.sh",
     "uninstall": "uninstall.sh"
   }
 }
