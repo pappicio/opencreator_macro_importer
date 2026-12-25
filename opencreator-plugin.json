@@ -1,8 +1,8 @@
 {
   "id": "opencreator-macro-importer",
   "name": "OpenCreator Macro Importer",
-  "version": "1.1.0",
-  "description": "Monitors Fluidd macros.json and imports changed macros into installed Fluidd and/or Mainsail interfaces.",
+  "version": "1.2.0",
+  "description": "Groups the Klipper macros in Fluidd and/or Mainsail by category, when Klipper restarts or macros.json changes. Keeps your own changes.",
   "author": "pappicio",
   "repository": "https://github.com/pappicio/opencreator_macro_importer",
   "scripts": {

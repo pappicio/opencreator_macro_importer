@@ -1,10 +1,12 @@
-/* macro_importer.c: native replacement for import_macros.py + daemon.sh.
+/* macro_importer.c: groups the Klipper macros in Fluidd and/or Mainsail.
  *
- *   macro-importer daemon                       watch the Fluidd macros.json and import on change
- *   macro-importer import <macros.json> fluidd|mainsail   one-shot import (same CLI as the old script)
+ *   macro-importer daemon                       regroup when Klipper restarts or macros.json changes
+ *   macro-importer plan [macros.json]           show the groups, write nothing
+ *   macro-importer import <macros.json> fluidd|mainsail   one-shot import
  *
- * Talks to Moonraker on 127.0.0.1:7125 (database + objects/list). One static binary, no Python.
- * Test/override environment: MI_PORT, MI_SOURCE, MI_CONFIG_DIR, MI_BACKUP_DIR, MI_DATA_DIR, MI_TMP_DIR,
+ * The macros are the ones Klipper has loaded; macros.json only suggests their category.
+ * Talks to Moonraker on 127.0.0.1:7125. One static binary, no Python.
+ * Test/override environment: MI_PORT, MI_SOURCE, MI_UDS, MI_CONFIG_DIR, MI_BACKUP_DIR, MI_DATA_DIR, MI_TMP_DIR,
  * MI_FLUIDD_DIR, MI_MAINSAIL_DIR, MI_INTERVAL. */
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
@@ -14,6 +16,9 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <glob.h>
+#include <limits.h>
+#include <malloc.h>
 #include <regex.h>
 #include <stdbool.h>
 #include <signal.h>
@@ -35,6 +40,7 @@
 static int mr_port = 7125;
 static char source_path[512] = "/usr/data/opencreator/opencreator-fs/fs/usr/data/opencreator/fluidd/macros.json";
 static char config_dir[512] = "/usr/data/opencreator/klipper/config";
+static char uds_path[256] = "/tmp/uds";   /* Klipper's socket */
 static char backup_dir[512], data_dir[512];
 static char tmp_dir[256] = "/tmp";
 static char fluidd_dir[256] = "/usr/data/fluidd", mainsail_dir[256] = "/usr/data/mainsail";
@@ -105,26 +111,6 @@ static char *read_file(const char *path, size_t *len) {
 
 static bool file_exists(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISREG(st.st_mode); }
 static bool dir_exists(const char *p) { struct stat st; return stat(p, &st) == 0 && S_ISDIR(st.st_mode); }
-
-/* byte-for-byte compare (the old scripts used cmp -s) */
-static bool files_equal(const char *a, const char *b) {
-    size_t la, lb;
-    char *x = read_file(a, &la), *y = read_file(b, &lb);
-    bool eq = x && y && la == lb && !memcmp(x, y, la);
-    free(x); free(y);
-    return eq;
-}
-
-static int copy_file(const char *from, const char *to) {
-    size_t n;
-    char *d = read_file(from, &n);
-    if (!d) return -1;
-    FILE *f = fopen(to, "wb");
-    int rc = (f && fwrite(d, 1, n, f) == n) ? 0 : -1;
-    if (f && fclose(f) != 0) rc = -1;
-    free(d);
-    return rc;
-}
 
 static void new_uuid(char out[37]) {
     unsigned char b[16];
@@ -232,16 +218,21 @@ static cJSON *http_json(const char *path) {
     return j;
 }
 
-/* database item value (detached), NULL when missing */
-static cJSON *db_get(const char *ns, const char *key) {
-    char path[256];
-    snprintf(path, sizeof path, "/server/database/item?namespace=%s&key=%s", ns, key);
-    cJSON *r = http_json(path);
-    if (!r) return NULL;
-    cJSON *res = cJSON_GetObjectItemCaseSensitive(r, "result");
-    cJSON *v = cJSON_DetachItemFromObjectCaseSensitive(res, "value");
+/* Current macros value in *out (NULL when the key does not exist). -1 on any other failure, so that a
+ * hiccup of Moonraker is never taken for an empty list. */
+static int db_read(const char *ns, cJSON **out) {
+    char path[256], *body;
+    *out = NULL;
+    snprintf(path, sizeof path, "/server/database/item?namespace=%s&key=macros", ns);
+    int st = http("GET", path, NULL, &body);
+    cJSON *r = (st == 200 && body) ? cJSON_Parse(body) : NULL;
+    free(body);
+    if (st == 404) return 0;
+    cJSON *v = cJSON_DetachItemFromObjectCaseSensitive(cJSON_GetObjectItemCaseSensitive(r, "result"), "value");
     cJSON_Delete(r);
-    return v;
+    if (!v) return fail("Moonraker database GET %s failed (HTTP %d)", ns, st);
+    *out = v;
+    return 0;
 }
 
 static int db_post(const char *ns, const char *key, cJSON *val) {
@@ -256,143 +247,374 @@ static int db_post(const char *ns, const char *key, cJSON *val) {
     int st = http("POST", "/server/database/item", txt, &resp);
     free(txt); free(resp);
     if (st < 200 || st >= 300) return fail("Moonraker database POST %s/%s failed (HTTP %d)", ns, key, st);
-    return st;
+    return 0;
 }
 
+/* startup | ready | error | shutdown, or "" when Moonraker / Klipper do not answer */
+static void klippy_state(char *dst, size_t n) {
+    cJSON *r = http_json("/printer/info");
+    const cJSON *s = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(r, "result"), "state");
+    snprintf(dst, n, "%s", cJSON_IsString(s) ? s->valuestring : "");
+    cJSON_Delete(r);
+}
+
+/* ---------------------------------------------------------------- string lists */
+typedef struct { char **v; int n, cap; } list_t;
+static void list_add(list_t *l, const char *s) {
+    if (l->n == l->cap) {
+        int nc = l->cap ? l->cap * 2 : 64;
+        char **nv = realloc(l->v, (size_t)nc * sizeof *nv);
+        if (!nv) return;
+        l->v = nv; l->cap = nc;
+    }
+    char *d = strdup(s);
+    if (d) l->v[l->n++] = d;
+}
+static bool list_has(const list_t *l, const char *s) {
+    for (int i = 0; i < l->n; i++) if (!strcasecmp(l->v[i], s)) return true;
+    return false;
+}
+static void list_free(list_t *l) { for (int i = 0; i < l->n; i++) free(l->v[i]); free(l->v); memset(l, 0, sizeof *l); }
 static int cmp_str(const void *a, const void *b) { return strcmp(*(char *const *)a, *(char *const *)b); }
 
-/* sorted copy of the printer object names (caller frees the array and the strings) */
-static char **object_names(int *n) {
+static int loaded_macros(list_t *out) {
     cJSON *r = http_json("/printer/objects/list");
-    const cJSON *objs = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(r, "result"), "objects");
-    if (!cJSON_IsArray(objs)) { cJSON_Delete(r); fail("Could not read /printer/objects/list from Moonraker"); return NULL; }
-    int cnt = cJSON_GetArraySize(objs), k = 0;
-    char **v = calloc((size_t)cnt + 1, sizeof *v);
-    const cJSON *o;
-    cJSON_ArrayForEach(o, objs) if (cJSON_IsString(o)) v[k++] = strdup(o->valuestring);
+    const cJSON *objs = cJSON_GetObjectItemCaseSensitive(cJSON_GetObjectItemCaseSensitive(r, "result"), "objects"), *o;
+    if (!cJSON_IsArray(objs)) { cJSON_Delete(r); return fail("Could not read /printer/objects/list from Moonraker"); }
+    cJSON_ArrayForEach(o, objs) if (cJSON_IsString(o) && !strncmp(o->valuestring, "gcode_macro ", 12)) list_add(out, o->valuestring + 12);
     cJSON_Delete(r);
-    qsort(v, (size_t)k, sizeof *v, cmp_str);
-    *n = k;
-    return v;
+    if (out->n) qsort(out->v, (size_t)out->n, sizeof *out->v, cmp_str);
+    return 0;
 }
-static void free_names(char **v, int n) { for (int i = 0; i < n; i++) free(v[i]); free(v); }
 
-/* ---------------------------------------------------------------- macro list helpers */
-static bool has_macro(const cJSON *stored, const char *name) {
-    const cJSON *m;
-    cJSON_ArrayForEach(m, stored) {
-        const cJSON *n = cJSON_GetObjectItemCaseSensitive(m, "name");
-        if (cJSON_IsString(n) && !strcasecmp(n->valuestring, name)) return true;
+/* ---------------------------------------------------------------- where each macro comes from */
+typedef struct { list_t seen, name, file; } origin_t;
+
+static char *trim(char *s) {
+    while (*s == ' ' || *s == '\t') s++;
+    char *e = s + strlen(s);
+    while (e > s && (e[-1] == ' ' || e[-1] == '\t')) *--e = 0;
+    return s;
+}
+
+/* Follow the [include]s from printer.cfg like Klipper does and note the file that defines each macro. */
+static void scan_configs(const char *path, origin_t *o) {
+    char real[PATH_MAX];
+    if (!realpath(path, real)) return;
+    for (int i = 0; i < o->seen.n; i++) if (!strcmp(o->seen.v[i], real)) return;
+    list_add(&o->seen, real);
+    char *txt = read_file(path, NULL);
+    if (!txt) return;
+    const char *slash = strrchr(path, '/');
+    int dirlen = slash ? (int)(slash - path) + 1 : 0;
+    for (char *line = txt, *next; line; line = next) {
+        next = strchr(line, '\n');
+        if (next) *next++ = 0;
+        line[strcspn(line, "#")] = 0;
+        char *end = strrchr(line, ']');
+        if (line[0] != '[' || !end) continue;
+        *end = 0;
+        char *head = trim(line + 1);
+        if (!strncmp(head, "include ", 8)) {
+            char pat[PATH_MAX];
+            char *inc = trim(head + 8);
+            int k = *inc == '/' ? snprintf(pat, sizeof pat, "%s", inc) : snprintf(pat, sizeof pat, "%.*s%s", dirlen, path, inc);
+            glob_t g;
+            if (k <= 0 || k >= (int)sizeof pat) continue;
+            if (glob(pat, 0, NULL, &g) == 0) for (size_t i = 0; i < g.gl_pathc; i++) scan_configs(g.gl_pathv[i], o);
+            globfree(&g);
+        } else if (!strncmp(head, "gcode_macro ", 12)) {
+            list_add(&o->name, trim(head + 12));
+            list_add(&o->file, slash ? slash + 1 : path);
+        }
     }
+    free(txt);
+}
+
+static bool one_of(const char *s, const char *const *set) {
+    for (; *set; set++) if (!strcasecmp(s, *set)) return true;
     return false;
 }
 
-static cJSON *ensure_category(cJSON *src, const char *name) {
-    cJSON *cats = cJSON_GetObjectItemCaseSensitive(src, "categories"), *c;
-    cJSON_ArrayForEach(c, cats) {
-        const cJSON *n = cJSON_GetObjectItemCaseSensitive(c, "name");
-        if (cJSON_IsString(n) && !strcasecmp(n->valuestring, name)) return c;
+/* printer.power_loss.cfg -> Power Loss, _oc-plugins.cfg -> OC Plugins */
+static void file_label(const char *name, char *dst, size_t n) {
+    static const char *const ACRONYMS[] = { "OC", "MPC", "MIDI", "AFC", "ACE", "WLED", "KAMP", "LED", "PID", "VDS", NULL };
+    static const char *const GENERIC[] = { "", "printer", "macro", "macros", "misc", NULL };
+    char b[256];
+    snprintf(b, sizeof b, "%s", name);
+    size_t l = strlen(b);
+    if (l >= 4 && !strcmp(b + l - 4, ".cfg")) b[l - 4] = 0;
+    char *s = !strncmp(b, "printer.", 8) ? b + 8 : b, *save = NULL;
+    size_t k = 0;
+    dst[0] = 0;
+    for (char *w = strtok_r(s, "-_. ", &save); w; w = strtok_r(NULL, "-_. ", &save)) {
+        if (one_of(w, ACRONYMS)) for (char *p = w; *p; p++) *p = (char)toupper((unsigned char)*p);
+        else *w = (char)toupper((unsigned char)*w);
+        k += (size_t)snprintf(dst + k, n - k, "%s%s", k ? " " : "", w);
+        if (k >= n) break;
     }
-    char id[37];
-    new_uuid(id);
-    c = cJSON_CreateObject();
-    cJSON_AddStringToObject(c, "id", id);
-    cJSON_AddStringToObject(c, "name", name);
-    cJSON_AddItemToArray(cats, c);
-    cJSON *exp = cJSON_GetObjectItemCaseSensitive(src, "expanded");
-    if (!cJSON_IsArray(exp)) {
-        exp = cJSON_CreateArray();
-        if (cJSON_HasObjectItem(src, "expanded")) cJSON_ReplaceItemInObjectCaseSensitive(src, "expanded", exp);
-        else cJSON_AddItemToObject(src, "expanded", exp);
-    }
-    cJSON_AddItemToArray(exp, cJSON_CreateNumber(cJSON_GetArraySize(cats)));
-    return c;
+    if (one_of(dst, GENERIC)) snprintf(dst, n, "Misc");
 }
 
-static void add_macro(cJSON *src, const cJSON *cat, const char *name) {
-    cJSON *m = cJSON_CreateObject();
-    cJSON_AddStringToObject(m, "alias", "");
-    cJSON_AddBoolToObject(m, "visible", 1);
-    cJSON_AddBoolToObject(m, "disabledWhilePrinting", 1);
-    cJSON_AddStringToObject(m, "color", "");
-    cJSON_AddStringToObject(m, "categoryId", cJSON_GetObjectItemCaseSensitive(cat, "id")->valuestring);
-    cJSON_AddStringToObject(m, "name", name);
-    cJSON_AddItemToArray(cJSON_GetObjectItemCaseSensitive(src, "stored"), m);
-}
-
-/* ---------------------------------------------------------------- source enrichment */
-static void add_vds_macros(cJSON *src) {
-    char acc[600], cfg[600];
-    snprintf(acc, sizeof acc, "%s/printer.accessory.dryer.cfg", config_dir);
-    snprintf(cfg, sizeof cfg, "%s/printer.dryer.cfg", config_dir);
-    if (!file_exists(acc) || !file_exists(cfg)) return;
-    char *txt = read_file(cfg, NULL);
-    if (!txt) return;
-    const char *pre = "[gcode_macro C5_DRYER_";
-    char *names[256];
-    int nn = 0;
-    for (char *line = txt, *next; line && *line; line = next) {
-        next = strchr(line, '\n');
-        if (next) *next++ = 0;
-        if (strncmp(line, pre, strlen(pre)) || nn >= 256) continue;
-        const char *p = line + strlen("[gcode_macro ");
-        size_t k = strlen("C5_DRYER_");
-        while (isalnum((unsigned char)p[k]) || p[k] == '_') k++;
-        if (k == strlen("C5_DRYER_") || p[k] != ']') continue;    /* needs at least one name char and the closing ] */
-        names[nn++] = strndup(p, k);
-    }
-    free(txt);
-    if (!nn) return;
-    cJSON *cat = ensure_category(src, "VDS Macros");
-    cJSON *stored = cJSON_GetObjectItemCaseSensitive(src, "stored");
-    int added = 0;
-    for (int i = 0; i < nn; i++) {
-        if (!has_macro(stored, names[i])) { add_macro(src, cat, names[i]); added++; }
-        free(names[i]);
-    }
-    printf("  VDS Macros added: %d\n", added);
-}
-
+/* ---------------------------------------------------------------- the plan: one category per visible macro */
+/* First match wins. "On / Off" goes first: C5_MISC_PURGE_LINE_ON is a switch, not a filament macro. */
 static const struct { const char *category, *pattern; } RULES[] = {
+    { "On / Off", "^C5_MISC_.*_(ON|OFF)$|NOTIFY_(ON|OFF)|PURGE_LINE_(ON|OFF)" },
+    { "VDS Macros", "^C5_DRYER_" },
     { "AFC", "AFC" }, { "MIDI", "MIDI" }, { "NOZZLES", "NOZZLE" }, { "Motors", "MOTOR|VREF|STEPPER" },
     { "Calibrations", "CALIB|MESH|RESONANCE|SHAPER|VFA|SCREWS_TILT|BELTS_RESPONSES|VIBRATIONS_PROFILE|EXCITATE_AXIS|BABYSTEP|LEVEL_SAVE|CENTER_Z" },
-    { "Filament", "FILAMENT|PURGE|TOOL_LOAD" },
-    { "Toolhead", "TOOL_SELECT|SELECT_TOOL|UNSELECT_TOOL|CHANGE_TOOL|TOOLCHANGE" },
+    { "Filament", "FILAMENT|PURGE|TOOL_LOAD|TOOL_UNLOAD|LOAD_SELECTED|LOAD_T[0-9]" },
+    { "Toolhead", "TOOL_SELECT|SELECT_TOOL|UNSELECT_TOOL|CHANGE_TOOL|TOOLCHANGE|^T[0-9]+$" },
     { "Timelapse", "TIMELAPSE|HYPERLAPSE|STREAM_DELAY" },
     { "Print", "PRINT|CANCEL_PRINT|START_PRINT|PAUSE|RESUME|SMART_PARK|SET_PAUSE|SET_PRINT_STATS" },
-    { "System", "CREATOR5|SCREEN_|SPEGNI_STAMPANTE" },
-    { "On / Off", "NOTIFY_(ON|OFF)|PURGE_LINE_(ON|OFF)" },
+    { "System", "CREATOR5|SCREEN_|SPEGNI|TUNNELED|REBOOT|SHUTDOWN" },
 };
 #define NRULES (sizeof RULES / sizeof RULES[0])
+#define GCODE_RE "^[GM][0-9]+(\\.[0-9]+)?$"        /* M106 & co: overridden commands, not buttons */
+#define OLD_ORPHANS "Non categorizzate"            /* group written by the versions before 1.2 */
 
-static int categorize_macros(cJSON *src) {
-    regex_t re[NRULES];
-    for (size_t i = 0; i < NRULES; i++)
-        if (regcomp(&re[i], RULES[i].pattern, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return fail("bad rule %s", RULES[i].category);
-    int n;
-    char **objs = object_names(&n);
-    int rc = 0;
-    if (!objs) rc = -1;
-    int count[NRULES] = {0}, order[NRULES], norder = 0;
-    cJSON *stored = cJSON_GetObjectItemCaseSensitive(src, "stored");
-    for (int i = 0; objs && i < n; i++) {
-        if (strncmp(objs[i], "gcode_macro ", 12)) continue;
-        const char *name = objs[i] + 12;
-        if (name[0] == '_' || has_macro(stored, name)) continue;
-        for (size_t r = 0; r < NRULES; r++) {
-            if (regexec(&re[r], name, 0, NULL, 0) != 0) continue;
-            add_macro(src, ensure_category(src, RULES[r].category), name);
-            if (!count[r]++) order[norder++] = (int)r;
-            break;
-        }
-    }
-    for (int i = 0; i < norder; i++) printf("  %s: %d macros added\n", RULES[order[i]].category, count[order[i]]);
-    if (objs) free_names(objs, n);
-    for (size_t i = 0; i < NRULES; i++) regfree(&re[i]);
-    return rc;
+typedef struct { char *name, *cat; const cJSON *entry; } item_t;   /* entry: the macros.json one, or NULL */
+typedef struct { item_t *v; int n; } plan_t;
+
+static const char *str_of(const cJSON *o, const char *key) {
+    const cJSON *s = cJSON_GetObjectItemCaseSensitive(o, key);
+    return cJSON_IsString(s) ? s->valuestring : "";
+}
+static void plan_add(plan_t *p, const char *name, const char *cat, const cJSON *entry) {
+    p->v[p->n++] = (item_t){ strdup(name), strdup(cat), entry };
+}
+static void plan_free(plan_t *p) {
+    for (int i = 0; i < p->n; i++) { free(p->v[i].name); free(p->v[i].cat); }
+    free(p->v);
+    memset(p, 0, sizeof *p);
 }
 
-/* ---------------------------------------------------------------- backups and targets */
+/* WLED_ON -> WLED; empty when the first word says nothing (C5_, OC_, SET_...) */
+static void family(const char *name, char *dst, size_t n) {
+    static const char *const NO_FAMILY[] = { "GET", "SET", "TEST", "LIST", "START", "STOP", "RUN", NULL };
+    size_t k = strcspn(name, "_");
+    dst[0] = 0;
+    if (!name[k] || k < 3 || k >= n) return;
+    for (size_t i = 0; i <= k; i++) dst[i] = i < k ? (char)toupper((unsigned char)name[i]) : 0;
+    if (one_of(dst, NO_FAMILY)) dst[0] = 0;
+}
+
+static int make_plan(const cJSON *src, const list_t *loaded, plan_t *p) {
+    regex_t re[NRULES], gcode;
+    for (size_t i = 0; i < NRULES; i++)
+        if (regcomp(&re[i], RULES[i].pattern, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return fail("bad rule %s", RULES[i].category);
+    if (regcomp(&gcode, GCODE_RE, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return fail("bad rule");
+    int nl = loaded->n;
+    p->n = 0;
+    p->v = calloc((size_t)nl + 1, sizeof *p->v);
+    bool *done = calloc((size_t)nl + 1, sizeof *done);
+    int *rest = calloc((size_t)nl + 1, sizeof *rest), nrest = 0;
+    char (*fam)[64] = calloc((size_t)nl + 1, sizeof *fam);
+    if (!p->v || !done || !rest || !fam) { free(done); free(rest); free(fam); return fail("out of memory"); }
+    for (int i = 0; i < nl; i++)
+        if (loaded->v[i][0] == '_' || regexec(&gcode, loaded->v[i], 0, NULL, 0) == 0) done[i] = true;
+
+    const cJSON *m, *c, *cats = cJSON_GetObjectItemCaseSensitive(src, "categories");
+    cJSON_ArrayForEach(m, cJSON_GetObjectItemCaseSensitive(src, "stored")) {
+        const char *id = str_of(m, "categoryId"), *cat = NULL;
+        cJSON_ArrayForEach(c, cats)
+            if (cJSON_IsString(cJSON_GetObjectItemCaseSensitive(c, "id")) && cJSON_IsString(cJSON_GetObjectItemCaseSensitive(c, "name")) &&
+                !strcmp(str_of(c, "id"), id)) cat = str_of(c, "name");
+        if (!cat || !cJSON_IsString(cJSON_GetObjectItemCaseSensitive(m, "categoryId"))) continue;
+        for (int i = 0; i < nl; i++)
+            if (!done[i] && !strcasecmp(loaded->v[i], str_of(m, "name"))) { plan_add(p, loaded->v[i], cat, m); done[i] = true; break; }
+    }
+    for (int i = 0; i < nl; i++) {
+        size_t r = 0;
+        if (done[i]) continue;
+        while (r < NRULES && regexec(&re[r], loaded->v[i], 0, NULL, 0) != 0) r++;
+        if (r < NRULES) plan_add(p, loaded->v[i], RULES[r].category, NULL);
+        else { family(loaded->v[i], fam[nrest], sizeof fam[0]); rest[nrest++] = i; }
+    }
+    if (nrest) {
+        origin_t *o = calloc(1, sizeof *o);
+        char top[600];
+        snprintf(top, sizeof top, "%s/printer.cfg", config_dir);
+        if (o) scan_configs(top, o);
+        for (int k = 0; k < nrest; k++) {
+            const char *name = loaded->v[rest[k]], *file = "";
+            char label[256];
+            int same = 0;
+            for (int j = 0; fam[k][0] && j < nrest; j++) same += !strcmp(fam[j], fam[k]);
+            for (int j = 0; o && j < o->name.n && j < o->file.n; j++) if (!strcasecmp(o->name.v[j], name)) file = o->file.v[j];
+            file_label(file, label, sizeof label);
+            plan_add(p, name, same >= 3 ? fam[k] : label, NULL);
+        }
+        if (o) { list_free(&o->seen); list_free(&o->name); list_free(&o->file); free(o); }
+    }
+    free(done); free(rest); free(fam);
+    for (size_t i = 0; i < NRULES; i++) regfree(&re[i]);
+    regfree(&gcode);
+    return 0;
+}
+
+static bool managed(const plan_t *p, const char *cat) {
+    for (int i = 0; i < p->n; i++) if (!strcasecmp(p->v[i].cat, cat)) return true;
+    for (size_t i = 0; i < NRULES; i++) if (!strcasecmp(RULES[i].category, cat)) return true;
+    return false;
+}
+
+/* ---------------------------------------------------------------- merge into what the interface has now */
+/* Only adds new macros and removes the ones Klipper no longer has. `known` are the macros placed by a previous
+ * run: if one is missing now, the user removed it, so it stays out. force: refill the managed groups from scratch. */
+typedef struct { const plan_t *plan; const list_t *loaded; const list_t *known; bool force, first; int added, removed; } job_t;
+static const list_t NOBODY;
+
+static void set_item(cJSON *o, const char *key, cJSON *v) {
+    if (cJSON_HasObjectItem(o, key)) cJSON_ReplaceItemInObjectCaseSensitive(o, key, v);
+    else cJSON_AddItemToObject(o, key, v);
+}
+static cJSON *need_array(cJSON *o, const char *key) {
+    if (!cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(o, key))) set_item(o, key, cJSON_CreateArray());
+    return cJSON_GetObjectItemCaseSensitive(o, key);
+}
+
+static void merge_mainsail(cJSON *cur, job_t *j) {
+    if (!cJSON_IsObject(cJSON_GetObjectItemCaseSensitive(cur, "macrogroups"))) set_item(cur, "macrogroups", cJSON_CreateObject());
+    if (j->first || j->force || !cJSON_GetObjectItemCaseSensitive(cur, "mode")) set_item(cur, "mode", cJSON_CreateString("expert"));
+    cJSON *groups = cJSON_GetObjectItemCaseSensitive(cur, "macrogroups"), *g, *m, *next, *nextm;
+    bool any = false;
+    cJSON_ArrayForEach(g, groups) if (cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(g, "macros")) > 0) any = true;
+    if (!any) j->known = &NOBODY;
+    for (g = groups->child; g; g = next) {
+        next = g->next;
+        cJSON *list = cJSON_GetObjectItemCaseSensitive(g, "macros");
+        if (!strcmp(str_of(g, "name"), OLD_ORPHANS)) { cJSON_Delete(cJSON_DetachItemViaPointer(groups, g)); continue; }
+        if (!cJSON_IsArray(list) || !list->child) continue;
+        if (j->force && managed(j->plan, str_of(g, "name"))) { set_item(g, "macros", cJSON_CreateArray()); continue; }
+        for (m = list->child; m; m = nextm) {
+            nextm = m->next;
+            if (!list_has(j->loaded, str_of(m, "name"))) { cJSON_Delete(cJSON_DetachItemViaPointer(list, m)); j->removed++; }
+        }
+        if (!list->child) cJSON_Delete(cJSON_DetachItemViaPointer(groups, g));
+    }
+    for (int i = 0; i < j->plan->n; i++) {
+        const item_t *it = &j->plan->v[i];
+        bool placed = false;
+        cJSON *home = NULL;
+        cJSON_ArrayForEach(g, groups) {
+            cJSON_ArrayForEach(m, cJSON_GetObjectItemCaseSensitive(g, "macros")) if (!strcasecmp(str_of(m, "name"), it->name)) placed = true;
+            if (!home && !strcasecmp(str_of(g, "name"), it->cat)) home = g;
+        }
+        if (placed || (!j->force && list_has(j->known, it->name))) continue;
+        if (!home) {
+            char id[37];
+            new_uuid(id);
+            home = cJSON_CreateObject();
+            cJSON_AddStringToObject(home, "name", it->cat);
+            cJSON_AddStringToObject(home, "color", "primary");
+            cJSON_AddStringToObject(home, "colorCustom", "#fff");
+            cJSON_AddBoolToObject(home, "showInStandby", 1);
+            cJSON_AddBoolToObject(home, "showInPause", 1);
+            cJSON_AddBoolToObject(home, "showInPrinting", 1);
+            cJSON_AddItemToObject(groups, id, home);
+        }
+        cJSON *list = need_array(home, "macros"), *e = cJSON_CreateObject();
+        int pos = 0;
+        cJSON_ArrayForEach(m, list) {
+            const cJSON *n = cJSON_GetObjectItemCaseSensitive(m, "pos");
+            if (cJSON_IsNumber(n) && n->valueint > pos) pos = n->valueint;
+        }
+        cJSON_AddNumberToObject(e, "pos", pos + 1);
+        cJSON_AddStringToObject(e, "name", it->name);
+        cJSON_AddStringToObject(e, "color", "group");
+        cJSON_AddBoolToObject(e, "showInStandby", 1);
+        cJSON_AddBoolToObject(e, "showInPrinting", 1);
+        cJSON_AddBoolToObject(e, "showInPause", 1);
+        cJSON_AddItemToArray(list, e);
+        j->added++;
+    }
+    if (j->force) for (g = groups->child; g; g = next) {
+        next = g->next;
+        if (managed(j->plan, str_of(g, "name")) && cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(g, "macros")) == 0)
+            cJSON_Delete(cJSON_DetachItemViaPointer(groups, g));
+    }
+}
+
+static cJSON *cat_by(const cJSON *cats, const char *key, const char *val, bool nocase) {
+    cJSON *c;
+    cJSON_ArrayForEach(c, cats) if (nocase ? !strcasecmp(str_of(c, key), val) : !strcmp(str_of(c, key), val)) return c;
+    return NULL;
+}
+
+static void merge_fluidd(cJSON *cur, job_t *j) {
+    cJSON *stored = need_array(cur, "stored"), *cats = need_array(cur, "categories"), *exp = need_array(cur, "expanded"), *m, *c, *next;
+    bool any = false;
+    cJSON_ArrayForEach(m, stored) if (cat_by(cats, "id", str_of(m, "categoryId"), false)) any = true;
+    if (!any) j->known = &NOBODY;
+    list_t touched = {0};
+    for (m = stored->child; m; m = next) {
+        next = m->next;
+        const char *cid = str_of(m, "categoryId");
+        c = cat_by(cats, "id", cid, false);
+        bool dead = !list_has(j->loaded, str_of(m, "name"));
+        if (!dead && !(j->force && c && managed(j->plan, str_of(c, "name")))) continue;
+        if (dead) j->removed++;
+        list_add(&touched, cid);
+        cJSON_Delete(cJSON_DetachItemViaPointer(stored, m));
+    }
+    for (int i = 0; i < j->plan->n; i++) {
+        const item_t *it = &j->plan->v[i];
+        cJSON *old = NULL;
+        cJSON_ArrayForEach(m, stored) if (!old && !strcasecmp(str_of(m, "name"), it->name)) old = m;
+        if (old && cat_by(cats, "id", str_of(old, "categoryId"), false)) continue;
+        if (!j->force && list_has(j->known, it->name)) continue;
+        c = cat_by(cats, "name", it->cat, true);
+        if (!c) {
+            char fresh[37];
+            const char *cid = str_of(it->entry, "categoryId");
+            if (!*cid || cat_by(cats, "id", cid, false)) { new_uuid(fresh); cid = fresh; }
+            c = cJSON_CreateObject();
+            cJSON_AddStringToObject(c, "id", cid);
+            cJSON_AddStringToObject(c, "name", it->cat);
+            cJSON_AddItemToArray(cats, c);
+            cJSON_AddItemToArray(exp, cJSON_CreateNumber(cJSON_GetArraySize(cats)));
+        }
+        if (!old) {
+            old = it->entry ? cJSON_Duplicate(it->entry, 1) : cJSON_CreateObject();
+            if (!it->entry) {
+                cJSON_AddStringToObject(old, "alias", "");
+                cJSON_AddBoolToObject(old, "visible", 1);
+                cJSON_AddBoolToObject(old, "disabledWhilePrinting", 1);
+                cJSON_AddStringToObject(old, "color", "");
+            }
+            set_item(old, "name", cJSON_CreateString(it->name));
+            cJSON_AddItemToArray(stored, old);
+        }
+        set_item(old, "categoryId", cJSON_CreateString(str_of(c, "id")));
+        j->added++;
+    }
+    for (c = cats->child; c; c = next) {
+        next = c->next;
+        bool used = false, hit = false;
+        for (int i = 0; i < touched.n; i++) if (!strcmp(touched.v[i], str_of(c, "id"))) hit = true;
+        cJSON_ArrayForEach(m, stored) if (!strcmp(str_of(m, "categoryId"), str_of(c, "id"))) used = true;
+        if (hit && !used) cJSON_Delete(cJSON_DetachItemViaPointer(cats, c));
+    }
+    list_free(&touched);
+}
+
+/* ---------------------------------------------------------------- import */
+static cJSON *load_source(const char *path) {
+    if (!path) return cJSON_Parse("{\"stored\":[],\"categories\":[]}");
+    char *txt = read_file(path, NULL);
+    if (!txt) { fail("cannot read %s", path); return NULL; }
+    cJSON *src = cJSON_Parse(txt);
+    free(txt);
+    if (!cJSON_IsObject(src) || !cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(src, "stored")) ||
+        !cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(src, "categories"))) {
+        cJSON_Delete(src);
+        fail("Invalid Fluidd macros.json structure");
+        return NULL;
+    }
+    return src;
+}
+
 static void backup(const char *ns, const cJSON *val) {
     if (!val) return;
     if (mkdir_p(backup_dir) != 0) { fprintf(stderr, "backup: cannot create %s\n", backup_dir); return; }
@@ -402,152 +624,77 @@ static void backup(const char *ns, const cJSON *val) {
     snprintf(path, sizeof path, "%s/macros_backup_%s_%lld%09ld.json", backup_dir, ns, (long long)ts.tv_sec, ts.tv_nsec);
     char *txt = cJSON_Print(val);
     FILE *f = txt ? fopen(path, "w") : NULL;
-    if (f) { fputs(txt, f); fputc('\n', f); fclose(f); printf("backup: %s\n", path); }
+    if (f) { fputs(txt, f); fputc('\n', f); fclose(f); }
     else fprintf(stderr, "backup: cannot write %s\n", path);
     free(txt);
 }
 
-static int to_fluidd(cJSON *src) {
-    cJSON *old = db_get("fluidd", "macros");
-    backup("fluidd", old);
-    cJSON_Delete(old);
-    int st = db_post("fluidd", "macros", src);
-    if (st < 0) return -1;
-    printf("fluidd: %d\n", st);
+/* false when there is no previous run */
+static bool read_known(const char *target, list_t *out) {
+    char path[600], *save = NULL;
+    snprintf(path, sizeof path, "%s/placed-%s.txt", data_dir, target);
+    char *txt = read_file(path, NULL);
+    if (!txt) return false;
+    for (char *w = strtok_r(txt, " \r\n", &save); w; w = strtok_r(NULL, " \r\n", &save)) list_add(out, w);
+    free(txt);
+    return true;
+}
+
+static int write_known(const char *target, const plan_t *p) {
+    char path[600], tmp[610];
+    snprintf(path, sizeof path, "%s/placed-%s.txt", data_dir, target);
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *f = fopen(tmp, "w");
+    if (!f) return fail("cannot write %s", tmp);
+    for (int i = 0; i < p->n; i++) fprintf(f, "%s\n", p->v[i].name);
+    if (fclose(f) != 0 || rename(tmp, path) != 0) return fail("cannot write %s", path);
     return 0;
 }
 
-static cJSON *new_macro_group(const char *name, char **names, const cJSON *stored, const char *cat_id) {
-    cJSON *g = cJSON_CreateObject(), *list = cJSON_CreateArray();
-    cJSON_AddStringToObject(g, "name", name);
-    cJSON_AddStringToObject(g, "color", "primary");
-    cJSON_AddStringToObject(g, "colorCustom", "#fff");
-    cJSON_AddBoolToObject(g, "showInStandby", 1);
-    cJSON_AddBoolToObject(g, "showInPause", 1);
-    cJSON_AddBoolToObject(g, "showInPrinting", 1);
-    cJSON_AddItemToObject(g, "macros", list);
-    int pos = 0;
-    const cJSON *m;
-    for (int i = 0; names ? names[i] : 0; i++) {   /* explicit names (orphans) */
-        cJSON *e = cJSON_CreateObject();
-        cJSON_AddNumberToObject(e, "pos", ++pos);
-        cJSON_AddStringToObject(e, "name", names[i]);
-        cJSON_AddStringToObject(e, "color", "group");
-        cJSON_AddBoolToObject(e, "showInStandby", 1);
-        cJSON_AddBoolToObject(e, "showInPrinting", 1);
-        cJSON_AddBoolToObject(e, "showInPause", 1);
-        cJSON_AddItemToArray(list, e);
+/* known == NULL: first run */
+static int import_target(const char *target, const list_t *loaded, const plan_t *plan, const list_t *known, bool force) {
+    cJSON *before;
+    if (db_read(target, &before) != 0) return -1;
+    job_t j = { .plan = plan, .loaded = loaded, .known = known ? known : &NOBODY, .force = force, .first = known == NULL };
+    cJSON *after = cJSON_IsObject(before) ? cJSON_Duplicate(before, 1) : cJSON_CreateObject();
+    if (!strcmp(target, "fluidd")) merge_fluidd(after, &j); else merge_mainsail(after, &j);
+    int rc = 0;
+    if (before && cJSON_Compare(before, after, 1)) log_line("%s: nothing to change", target);
+    else {
+        backup(target, before);
+        rc = db_post(target, "macros", after);
+        if (rc == 0) log_line("%s: %d macros added, %d removed%s", target, j.added, j.removed, force ? " (rebuilt)" : "");
     }
-    if (cat_id) cJSON_ArrayForEach(m, stored) {   /* macros of one category */
-        const cJSON *cid = cJSON_GetObjectItemCaseSensitive(m, "categoryId"), *n = cJSON_GetObjectItemCaseSensitive(m, "name");
-        if (!cJSON_IsString(cid) || strcmp(cid->valuestring, cat_id) || !cJSON_IsString(n)) continue;
-        cJSON *e = cJSON_CreateObject();
-        cJSON_AddNumberToObject(e, "pos", ++pos);
-        cJSON_AddStringToObject(e, "name", n->valuestring);
-        cJSON_AddStringToObject(e, "color", "group");
-        cJSON_AddBoolToObject(e, "showInStandby", 1);
-        cJSON_AddBoolToObject(e, "showInPrinting", 1);
-        cJSON_AddBoolToObject(e, "showInPause", 1);
-        cJSON_AddItemToArray(list, e);
-    }
-    return g;
-}
-
-/* group id of the LAST group called `name` (dict comprehension semantics), or NULL */
-static const char *group_id_by_name(const cJSON *groups, const char *name) {
-    const char *id = NULL;
-    const cJSON *g;
-    cJSON_ArrayForEach(g, groups) {
-        const cJSON *n = cJSON_GetObjectItemCaseSensitive(g, "name");
-        if (cJSON_IsString(n) && !strcmp(n->valuestring, name)) id = g->string;
-    }
-    return id;
-}
-
-static void set_group(cJSON *groups, const char *id, cJSON *g) {
-    if (cJSON_HasObjectItem(groups, id)) cJSON_ReplaceItemInObjectCaseSensitive(groups, id, g);
-    else cJSON_AddItemToObject(groups, id, g);
-}
-
-static int to_mainsail(cJSON *src) {
-    cJSON *cur = db_get("mainsail", "macros");
-    if (!cJSON_IsObject(cur) || cJSON_GetArraySize(cur) == 0) {
-        cJSON_Delete(cur);
-        cur = cJSON_CreateObject();
-        cJSON_AddStringToObject(cur, "mode", "expert");
-        cJSON_AddObjectToObject(cur, "macrogroups");
-    }
-    backup("mainsail", cur);
-    if (cJSON_HasObjectItem(cur, "mode")) cJSON_ReplaceItemInObjectCaseSensitive(cur, "mode", cJSON_CreateString("expert"));
-    else cJSON_AddStringToObject(cur, "mode", "expert");
-    cJSON *groups = cJSON_GetObjectItemCaseSensitive(cur, "macrogroups");
-    if (!cJSON_IsObject(groups)) { groups = cJSON_CreateObject(); cJSON_AddItemToObject(cur, "macrogroups", groups); }
-
-    /* by_name is fixed before the loop, like the Python dict built once */
-    cJSON *snapshot = cJSON_Duplicate(groups, 1);
-    const cJSON *stored = cJSON_GetObjectItemCaseSensitive(src, "stored"), *cat;
-    cJSON_ArrayForEach(cat, cJSON_GetObjectItemCaseSensitive(src, "categories")) {
-        const cJSON *cn = cJSON_GetObjectItemCaseSensitive(cat, "name"), *ci = cJSON_GetObjectItemCaseSensitive(cat, "id");
-        if (!cJSON_IsString(cn) || !cJSON_IsString(ci)) continue;
-        char fresh[37];
-        const char *gid = group_id_by_name(snapshot, cn->valuestring);
-        if (!gid) { new_uuid(fresh); gid = fresh; }
-        cJSON *g = new_macro_group(cn->valuestring, NULL, stored, ci->valuestring);
-        printf("  %s: %d macros\n", cn->valuestring, cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(g, "macros")));
-        set_group(groups, gid, g);
-    }
-
-    int n, rc = 0;
-    char **objs = object_names(&n);
-    if (!objs) { cJSON_Delete(snapshot); cJSON_Delete(cur); return -1; }
-    char **orphans = calloc((size_t)n + 1, sizeof *orphans);
-    int no = 0;
-    for (int i = 0; i < n; i++) {
-        if (strncmp(objs[i], "gcode_macro ", 12) || objs[i][12] == '_') continue;
-        const char *name = objs[i] + 12;
-        bool used = false;
-        const cJSON *g, *m;
-        cJSON_ArrayForEach(g, groups) {
-            const cJSON *gn = cJSON_GetObjectItemCaseSensitive(g, "name");
-            if (cJSON_IsString(gn) && !strcmp(gn->valuestring, "Non categorizzate")) continue;
-            cJSON_ArrayForEach(m, cJSON_GetObjectItemCaseSensitive(g, "macros")) {
-                const cJSON *mn = cJSON_GetObjectItemCaseSensitive(m, "name");
-                if (cJSON_IsString(mn) && !strcasecmp(mn->valuestring, name)) used = true;
-            }
-        }
-        if (!used) orphans[no++] = (char *)name;
-    }
-    if (no) {
-        char fresh[37];
-        const char *gid = group_id_by_name(snapshot, "Non categorizzate");
-        if (!gid) { new_uuid(fresh); gid = fresh; }
-        set_group(groups, gid, new_macro_group("Non categorizzate", orphans, NULL, NULL));
-        printf("  Non categorizzate: %d macros\n", no);
-    }
-    free(orphans);
-    free_names(objs, n);
-    cJSON_Delete(snapshot);
-
-    printf("Total in source JSON: %d\n", cJSON_GetArraySize(cJSON_GetObjectItemCaseSensitive(src, "stored")));
-    int st = db_post("mainsail", "macros", cur);
-    if (st < 0) rc = -1; else printf("mainsail: %d\n", st);
-    cJSON_Delete(cur);
+    cJSON_Delete(before);
+    cJSON_Delete(after);
     return rc;
 }
 
-static int import_file(const char *path, const char *target) {
-    char *txt = read_file(path, NULL);
-    if (!txt) return fail("cannot read %s", path);
-    cJSON *src = cJSON_Parse(txt);
-    free(txt);
-    if (!cJSON_IsObject(src) || !cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(src, "stored")) ||
-        !cJSON_IsArray(cJSON_GetObjectItemCaseSensitive(src, "categories"))) {
-        cJSON_Delete(src);
-        return fail("Invalid Fluidd macros.json structure");
+static void show_plan(const plan_t *p) {
+    int groups = 0;
+    for (int i = 0; i < p->n; i++) {
+        int n = 0;
+        bool first = true;
+        for (int k = 0; k < p->n; k++) if (!strcmp(p->v[k].cat, p->v[i].cat)) { if (k < i) first = false; n++; }
+        if (!first) continue;
+        groups++;
+        printf("%s (%d):", p->v[i].cat, n);
+        for (int k = i; k < p->n; k++) if (!strcmp(p->v[k].cat, p->v[i].cat)) printf(" %s", p->v[k].name);
+        putchar('\n');
     }
-    add_vds_macros(src);
-    int rc = categorize_macros(src);
-    if (rc == 0) rc = !strcmp(target, "fluidd") ? to_fluidd(src) : to_mainsail(src);
+    printf("Total: %d macros in %d groups\n", p->n, groups);
+}
+
+/* plan (target NULL) or one-shot import */
+static int one_shot(const char *file, const char *target) {
+    cJSON *src = load_source(file);
+    list_t loaded = {0};
+    plan_t plan = {0};
+    int rc = src ? loaded_macros(&loaded) : -1;
+    if (rc == 0) rc = make_plan(src, &loaded, &plan);
+    if (rc == 0) { if (target) rc = import_target(target, &loaded, &plan, NULL, false); else show_plan(&plan); }
+    plan_free(&plan);
+    list_free(&loaded);
     cJSON_Delete(src);
     return rc;
 }
@@ -561,50 +708,101 @@ static void write_pid(const char *pidfile) {
     if (f) { fprintf(f, "%d\n", (int)getpid()); fclose(f); }
 }
 
-static void sync_target(const char *target, const char *dir) {
-    if (!dir_exists(dir)) return;
-    char state[600], snap[600], force[600];
-    snprintf(state, sizeof state, "%s/last-successful-%s.json", data_dir, target);
-    snprintf(snap, sizeof snap, "%s/.candidate-%s.json", data_dir, target);
-    snprintf(force, sizeof force, "%s/opencreator-macro-importer-force-%s", tmp_dir, target);
-    bool forced = file_exists(force);
-    if (!forced && file_exists(state) && files_equal(source_path, state)) return;
-    /* stable snapshot: if the source changes while copied, retry next cycle */
-    if (copy_file(source_path, snap) != 0) { log_line("Could not snapshot source for %s.", target); unlink(snap); return; }
-    if (!files_equal(source_path, snap)) { log_line("Source changed while being copied; retrying next cycle."); unlink(snap); return; }
-    log_line("Detected new/changed macros.json; importing to %s.", target);
-    fflush(stdout);
-    if (import_file(snap, target) == 0) {
-        if (rename(snap, state) == 0) { unlink(force); log_line("Import to %s completed; saved comparison baseline.", target); }
-        else { log_line("Import to %s succeeded but baseline update failed; will retry.", target); unlink(snap); }
-    } else {
-        log_line("ERROR: %s", errbuf);
-        log_line("Import to %s failed; previous baseline preserved.", target);
-        unlink(snap);
+typedef struct { bool there; unsigned long long ino; long long size, sec; long nsec; } stamp_t;
+static stamp_t stamp(const char *path) {
+    struct stat st;
+    stamp_t s;
+    memset(&s, 0, sizeof s);
+    if (stat(path, &st) != 0) return s;
+    s.there = true; s.ino = st.st_ino; s.size = st.st_size; s.sec = st.st_mtim.tv_sec; s.nsec = st.st_mtim.tv_nsec;
+    return s;
+}
+static bool same_stamp(const stamp_t *a, const stamp_t *b) {
+    return a->there == b->there && a->ino == b->ino && a->size == b->size && a->sec == b->sec && a->nsec == b->nsec;
+}
+
+static char last_note[600];
+static void say_once(const char *msg) {
+    if (strcmp(msg, last_note)) log_line("%s", msg);
+    snprintf(last_note, sizeof last_note, "%s", msg);
+}
+static void say_error(void) {
+    char b[600];
+    snprintf(b, sizeof b, "ERROR: %s; will retry.", errbuf);
+    say_once(b);
+}
+
+static const char *const TARGETS[2] = { "fluidd", "mainsail" };
+static void force_path(int t, char *dst, size_t n) { snprintf(dst, n, "%s/opencreator-macro-importer-force-%s", tmp_dir, TARGETS[t]); }
+
+/* A few stat() calls. Configs and Moonraker are read only after a trigger: Klipper (re)started (its socket is
+ * recreated every time), macros.json changed, force requested, or the monitor itself just started. */
+static void tick(void) {
+    static stamp_t last_sock, last_src;
+    static bool started, todo[2];
+    const char *dirs[2] = { fluidd_dir, mainsail_dir };
+    stamp_t sock = stamp(uds_path), srcst = stamp(source_path);
+    if (!started || !same_stamp(&sock, &last_sock) || !same_stamp(&srcst, &last_src)) {
+        started = true;
+        last_sock = sock; last_src = srcst;
+        todo[0] = todo[1] = true;
+        last_note[0] = 0;
     }
-    fflush(stdout);
+    bool forced[2];
+    char fp[400];
+    for (int t = 0; t < 2; t++) {
+        bool here = dir_exists(dirs[t]);
+        force_path(t, fp, sizeof fp);
+        forced[t] = here && file_exists(fp);
+        todo[t] = here && (todo[t] || forced[t]);
+    }
+    if ((!todo[0] && !todo[1]) || !sock.there) return;     /* no socket: Klipper is not running here */
+    char state[32];
+    klippy_state(state, sizeof state);
+    if (!strcmp(state, "error") || !strcmp(state, "shutdown")) {   /* only a restart gets out of these: wait for the next socket */
+        char b[120];
+        snprintf(b, sizeof b, "Klipper is in %s state; waiting for its next start.", state);
+        say_once(b);
+        todo[0] = todo[1] = false;
+        return;
+    }
+    if (strcmp(state, "ready")) return;
+
+    cJSON *src = load_source(srcst.there ? source_path : NULL);
+    list_t loaded = {0};
+    plan_t plan = {0};
+    if (!src || loaded_macros(&loaded) != 0 || make_plan(src, &loaded, &plan) != 0) say_error();
+    else for (int t = 0; t < 2; t++) {
+        if (!todo[t]) continue;
+        list_t known = {0};
+        bool have = read_known(TARGETS[t], &known);
+        if (import_target(TARGETS[t], &loaded, &plan, have ? &known : NULL, forced[t]) != 0 || write_known(TARGETS[t], &plan) != 0) say_error();
+        else {
+            force_path(t, fp, sizeof fp);
+            if (forced[t]) unlink(fp);
+            todo[t] = false;
+        }
+        list_free(&known);
+    }
+    plan_free(&plan);
+    list_free(&loaded);
+    cJSON_Delete(src);
+    malloc_trim(0);
 }
 
 static int daemon_run(void) {
     char pidfile[300];
     snprintf(pidfile, sizeof pidfile, "%s/opencreator-macro-importer.pid", tmp_dir);
+    mallopt(M_ARENA_MAX, 1);
+    mallopt(M_TRIM_THRESHOLD, 64 * 1024);
     signal(SIGTERM, on_signal);
     signal(SIGINT, on_signal);
     signal(SIGPIPE, SIG_IGN);
     mkdir_p(data_dir);
     write_pid(pidfile);
-    log_line("Monitor started; polling interval: %ds", interval_s);
-    int last_missing = -1;   /* log "source missing" only when the state changes */
+    log_line("Monitor started; waiting for Klipper starts on %s", uds_path);
     while (!stop_flag) {
-        bool have = file_exists(source_path);
-        if (!have) {
-            if (last_missing != 1) log_line("Source macros.json not found; waiting.");
-            last_missing = 1;
-        } else {
-            last_missing = 0;
-            sync_target("fluidd", fluidd_dir);
-            sync_target("mainsail", mainsail_dir);
-        }
+        tick();
         fflush(stdout);
         for (int i = 0; i < interval_s && !stop_flag; i++) sleep(1);
     }
@@ -627,6 +825,7 @@ int main(int argc, char **argv) {
     snprintf(backup_dir, sizeof backup_dir, "%s/data/backups", plugin_dir);
     snprintf(data_dir, sizeof data_dir, "%s/data", plugin_dir);
     env_str("MI_SOURCE", source_path, sizeof source_path);
+    env_str("MI_UDS", uds_path, sizeof uds_path);
     env_str("MI_CONFIG_DIR", config_dir, sizeof config_dir);
     env_str("MI_BACKUP_DIR", backup_dir, sizeof backup_dir);
     env_str("MI_DATA_DIR", data_dir, sizeof data_dir);
@@ -640,9 +839,13 @@ int main(int argc, char **argv) {
 
     if (argc == 2 && !strcmp(argv[1], "daemon")) return daemon_run();
     if (argc == 4 && !strcmp(argv[1], "import") && (!strcmp(argv[3], "fluidd") || !strcmp(argv[3], "mainsail"))) {
-        if (import_file(argv[2], argv[3]) != 0) { fprintf(stderr, "ERROR: %s\n", errbuf); return 1; }
+        if (one_shot(argv[2], argv[3]) != 0) { fprintf(stderr, "ERROR: %s\n", errbuf); return 1; }
         return 0;
     }
-    fprintf(stderr, "Usage: %s daemon | import macros.json fluidd|mainsail\n", argv[0]);
+    if ((argc == 2 || argc == 3) && !strcmp(argv[1], "plan")) {
+        if (one_shot(argc == 3 ? argv[2] : file_exists(source_path) ? source_path : NULL, NULL) != 0) { fprintf(stderr, "ERROR: %s\n", errbuf); return 1; }
+        return 0;
+    }
+    fprintf(stderr, "Usage: %s daemon | plan [macros.json] | import macros.json fluidd|mainsail\n", argv[0]);
     return 2;
 }

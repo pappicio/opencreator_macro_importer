@@ -19,7 +19,7 @@ mips:
 	file bin/macro-importer
 
 test: host
-	sh tests/run.sh
+	python3 -I tests/run.py $(CURDIR)/build/macro-importer
 
 clean:
 	rm -rf build
