@@ -1,6 +1,3 @@
 #!/bin/sh
-set -eu
-PLUGIN_DIR=${OC_PLUGIN_DIR:-$(CDPATH= cd -- "$(dirname "$0")" && pwd)}
-sh "$PLUGIN_DIR/scripts/monitor.sh" stop
-sh "$PLUGIN_DIR/install.sh"
-echo "OpenCreator Macro Importer updated."
+# As install.sh, but it asks about the other machine only when something is missing there.
+exec sh "$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)/install.sh" --update
