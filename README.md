@@ -3,6 +3,9 @@
 Groups the Klipper macros in Fluidd and/or Mainsail on the FlashForge Creator 5 (SoC mode). One native static binary, no Python.
 SBC (tunneled) version: https://github.com/pappicio/oc-tunneled-macro-importer
 
+> **Disclaimer:** use this plugin at your own risk. The author takes no responsibility for any damage to the printer,
+> to prints, to property or to people caused by using it.
+
 Install: `oc-plugin install https://github.com/pappicio/opencreator_macro_importer`
 
 ## How it works
