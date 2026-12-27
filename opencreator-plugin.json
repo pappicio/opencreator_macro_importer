@@ -3,6 +3,7 @@
   "name": "OpenCreator Macro Importer",
   "version": "1.2.3",
   "description": "Groups the Klipper macros in Fluidd and/or Mainsail by category, when Klipper restarts or macros.json changes. Keeps your own changes.",
+  "install_on": "printer",
   "requires": {
     "models": ["Creator5", "Creator5Pro"],
     "modes": ["soc", "sbc"]
