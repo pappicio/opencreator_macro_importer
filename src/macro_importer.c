@@ -325,7 +325,7 @@ static void scan_configs(const char *path, origin_t *o) {
             globfree(&g);
         } else if (!strncmp(head, "gcode_macro ", 12)) {
             list_add(&o->name, trim(head + 12));
-            list_add(&o->file, slash ? slash + 1 : path);
+            list_add(&o->file, path);
         }
     }
     free(txt);
@@ -341,7 +341,8 @@ static void file_label(const char *name, char *dst, size_t n) {
     static const char *const ACRONYMS[] = { "OC", "MPC", "MIDI", "AFC", "ACE", "WLED", "KAMP", "LED", "PID", "VDS", NULL };
     static const char *const GENERIC[] = { "", "printer", "macro", "macros", "misc", NULL };
     char b[256];
-    snprintf(b, sizeof b, "%s", name);
+    const char *base = strrchr(name, '/');
+    snprintf(b, sizeof b, "%s", base ? base + 1 : name);
     size_t l = strlen(b);
     if (l >= 4 && !strcmp(b + l - 4, ".cfg")) b[l - 4] = 0;
     char *s = !strncmp(b, "printer.", 8) ? b + 8 : b, *save = NULL;
@@ -354,6 +355,29 @@ static void file_label(const char *name, char *dst, size_t n) {
         if (k >= n) break;
     }
     if (one_of(dst, GENERIC)) snprintf(dst, n, "Misc");
+}
+
+/* .../plugins/oc-tunneled-wled.cfg -> WLED, the same on both machines. false: not a file of a plugin.
+ * The folders: of oc-plugin, of the API Server, of the Mode Monitor, of the notifier. */
+static bool plugin_label(const char *path, char *dst, size_t n) {
+    static const char *const FOLDERS[] = { "plugins", "api-server", "mode-monitor", "notifier", NULL };
+    static const char *const EMPTY[] = { "OC", "opencreator", "tunneled", NULL };
+    char dir[256], word[64];
+    const char *file = strrchr(path, '/'), *from = file;
+    if (!file) return false;
+    while (from > path && from[-1] != '/') from--;
+    snprintf(dir, sizeof dir, "%.*s", (int)(file - from), from);
+    int i = 0;
+    while (FOLDERS[i] && strcmp(FOLDERS[i], dir)) i++;
+    if (!FOLDERS[i]) return false;
+    file_label(path, dst, n);
+    for (char *sp; (sp = strchr(dst, ' ')) != NULL; ) {
+        snprintf(word, sizeof word, "%.*s", (int)(sp - dst), dst);
+        if (!one_of(word, EMPTY)) break;
+        memmove(dst, sp + 1, strlen(sp + 1) + 1);
+    }
+    if (!strcmp(dst, "Plugins")) snprintf(dst, n, "OC Plugins");
+    return true;
 }
 
 /* ---------------------------------------------------------------- the plan: one category per visible macro */
@@ -372,9 +396,12 @@ static const struct { const char *category, *pattern; } RULES[] = {
 #define NRULES (sizeof RULES / sizeof RULES[0])
 #define GCODE_RE "^[GM][0-9]+(\\.[0-9]+)?$"        /* M106 & co: overridden commands, not buttons */
 #define OLD_ORPHANS "Non categorizzate"            /* group written by the versions before 1.2 */
+/* the switches between modes and screens: together in System on both machines, whichever plugin brings them */
+#define SWITCH_RE "^(TUNNELED_MODE|SOC_MODE|SCREEN_(GRUMPY|HELIX|HAPPY))$"
+#define REBUILD "2"      /* when the way of grouping changes: the automatic groups are made again, once */
 
 typedef struct { char *name, *cat; const cJSON *entry; } item_t;   /* entry: the macros.json one, or NULL */
-typedef struct { item_t *v; int n; } plan_t;
+typedef struct { item_t *v; int n; list_t before; } plan_t;       /* before: groups that the versions before 1.3 could have made */
 
 static const char *str_of(const cJSON *o, const char *key) {
     const cJSON *s = cJSON_GetObjectItemCaseSensitive(o, key);
@@ -386,6 +413,7 @@ static void plan_add(plan_t *p, const char *name, const char *cat, const cJSON *
 static void plan_free(plan_t *p) {
     for (int i = 0; i < p->n; i++) { free(p->v[i].name); free(p->v[i].cat); }
     free(p->v);
+    list_free(&p->before);
     memset(p, 0, sizeof *p);
 }
 
@@ -400,19 +428,40 @@ static void family(const char *name, char *dst, size_t n) {
 }
 
 static int make_plan(const cJSON *src, const list_t *loaded, plan_t *p) {
-    regex_t re[NRULES], gcode;
+    regex_t re[NRULES], gcode, sw;
     for (size_t i = 0; i < NRULES; i++)
         if (regcomp(&re[i], RULES[i].pattern, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return fail("bad rule %s", RULES[i].category);
-    if (regcomp(&gcode, GCODE_RE, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return fail("bad rule");
+    if (regcomp(&gcode, GCODE_RE, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0 ||
+        regcomp(&sw, SWITCH_RE, REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) return fail("bad rule");
     int nl = loaded->n;
     p->n = 0;
     p->v = calloc((size_t)nl + 1, sizeof *p->v);
     bool *done = calloc((size_t)nl + 1, sizeof *done);
     int *rest = calloc((size_t)nl + 1, sizeof *rest), nrest = 0;
     char (*fam)[64] = calloc((size_t)nl + 1, sizeof *fam);
-    if (!p->v || !done || !rest || !fam) { free(done); free(rest); free(fam); return fail("out of memory"); }
+    const char **from = calloc((size_t)nl + 1, sizeof *from);       /* the file of each one */
+    origin_t *o = calloc(1, sizeof *o);
+    if (!p->v || !done || !rest || !fam || !from || !o) {
+        free(done); free(rest); free(fam); free(from); free(o);
+        return fail("out of memory");
+    }
+    char top[600], label[256];
+    snprintf(top, sizeof top, "%s/printer.cfg", config_dir);
+    scan_configs(top, o);
+    list_add(&p->before, "My Printer");      /* the sections of the plugins were written there */
+    for (int i = 0; i < nl; i++) {
+        from[i] = "";
+        for (int j = 0; j < o->name.n && j < o->file.n; j++) if (!strcasecmp(o->name.v[j], loaded->v[i])) from[i] = o->file.v[j];
+    }
     for (int i = 0; i < nl; i++)
         if (loaded->v[i][0] == '_' || regexec(&gcode, loaded->v[i], 0, NULL, 0) == 0) done[i] = true;
+        else {
+            char head[64];
+            file_label(from[i], label, sizeof label);
+            if (!list_has(&p->before, label)) list_add(&p->before, label);
+            family(loaded->v[i], head, sizeof head);
+            if (*head && !list_has(&p->before, head)) list_add(&p->before, head);
+        }
 
     const cJSON *m, *c, *cats = cJSON_GetObjectItemCaseSensitive(src, "categories");
     cJSON_ArrayForEach(m, cJSON_GetObjectItemCaseSensitive(src, "stored")) {
@@ -427,33 +476,29 @@ static int make_plan(const cJSON *src, const list_t *loaded, plan_t *p) {
     for (int i = 0; i < nl; i++) {
         size_t r = 0;
         if (done[i]) continue;
+        if (regexec(&sw, loaded->v[i], 0, NULL, 0) == 0) { plan_add(p, loaded->v[i], "System", NULL); continue; }
+        if (plugin_label(from[i], label, sizeof label)) { plan_add(p, loaded->v[i], label, NULL); continue; }
         while (r < NRULES && regexec(&re[r], loaded->v[i], 0, NULL, 0) != 0) r++;
         if (r < NRULES) plan_add(p, loaded->v[i], RULES[r].category, NULL);
         else { family(loaded->v[i], fam[nrest], sizeof fam[0]); rest[nrest++] = i; }
     }
-    if (nrest) {
-        origin_t *o = calloc(1, sizeof *o);
-        char top[600];
-        snprintf(top, sizeof top, "%s/printer.cfg", config_dir);
-        if (o) scan_configs(top, o);
-        for (int k = 0; k < nrest; k++) {
-            const char *name = loaded->v[rest[k]], *file = "";
-            char label[256];
-            int same = 0;
-            for (int j = 0; fam[k][0] && j < nrest; j++) same += !strcmp(fam[j], fam[k]);
-            for (int j = 0; o && j < o->name.n && j < o->file.n; j++) if (!strcasecmp(o->name.v[j], name)) file = o->file.v[j];
-            file_label(file, label, sizeof label);
-            plan_add(p, name, same >= 3 ? fam[k] : label, NULL);
-        }
-        if (o) { list_free(&o->seen); list_free(&o->name); list_free(&o->file); free(o); }
+    for (int k = 0; k < nrest; k++) {
+        int same = 0;
+        for (int j = 0; fam[k][0] && j < nrest; j++) same += !strcmp(fam[j], fam[k]);
+        file_label(from[rest[k]], label, sizeof label);
+        plan_add(p, loaded->v[rest[k]], same >= 3 ? fam[k] : label, NULL);
     }
-    free(done); free(rest); free(fam);
+    list_free(&o->seen); list_free(&o->name); list_free(&o->file); free(o);
+    free(done); free(rest); free(fam); free(from);
     for (size_t i = 0; i < NRULES; i++) regfree(&re[i]);
     regfree(&gcode);
+    regfree(&sw);
     return 0;
 }
 
+/* asked only for a rebuild */
 static bool managed(const plan_t *p, const char *cat) {
+    if (list_has(&p->before, cat)) return true;
     for (int i = 0; i < p->n; i++) if (!strcasecmp(p->v[i].cat, cat)) return true;
     for (size_t i = 0; i < NRULES; i++) if (!strcasecmp(RULES[i].category, cat)) return true;
     return false;
@@ -651,6 +696,22 @@ static int write_known(const char *target, const plan_t *p) {
     return 0;
 }
 
+/* The groups here are of a version that made them in another way */
+static bool must_rebuild(const char *target) {
+    char path[600];
+    snprintf(path, sizeof path, "%s/rebuilt-%s.txt", data_dir, target);
+    char *txt = read_file(path, NULL);
+    bool same = txt && !strncmp(txt, REBUILD "\n", sizeof REBUILD);
+    free(txt);
+    return !same;
+}
+static void write_rebuilt(const char *target) {
+    char path[600];
+    snprintf(path, sizeof path, "%s/rebuilt-%s.txt", data_dir, target);
+    FILE *f = fopen(path, "w");
+    if (f) { fputs(REBUILD "\n", f); fclose(f); }
+}
+
 /* known == NULL: first run */
 static int import_target(const char *target, const list_t *loaded, const plan_t *plan, const list_t *known, bool force) {
     cJSON *before;
@@ -776,8 +837,9 @@ static void tick(void) {
         if (!todo[t]) continue;
         list_t known = {0};
         bool have = read_known(TARGETS[t], &known);
-        if (import_target(TARGETS[t], &loaded, &plan, have ? &known : NULL, forced[t]) != 0 || write_known(TARGETS[t], &plan) != 0) say_error();
+        if (import_target(TARGETS[t], &loaded, &plan, have ? &known : NULL, forced[t] || (have && must_rebuild(TARGETS[t]))) != 0 || write_known(TARGETS[t], &plan) != 0) say_error();
         else {
+            write_rebuilt(TARGETS[t]);
             force_path(t, fp, sizeof fp);
             if (forced[t]) unlink(fp);
             todo[t] = false;
