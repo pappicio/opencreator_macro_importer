@@ -29,6 +29,7 @@
 #include <strings.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -796,6 +797,69 @@ static void say_error(void) {
 static const char *const TARGETS[2] = { "fluidd", "mainsail" };
 static void force_path(int t, char *dst, size_t n) { snprintf(dst, n, "%s/opencreator-macro-importer-force-%s", tmp_dir, TARGETS[t]); }
 
+typedef struct { bool done[2]; char err[sizeof errbuf]; } work_t;
+
+/* The import itself: all the configs and what Moonraker answers are in memory here */
+static work_t import_all(bool with_source, const bool todo[2], const bool forced[2]) {
+    work_t w;
+    memset(&w, 0, sizeof w);
+    cJSON *src = load_source(with_source ? source_path : NULL);
+    list_t loaded = {0};
+    plan_t plan = {0};
+    if (!src || loaded_macros(&loaded) != 0 || make_plan(src, &loaded, &plan) != 0) snprintf(w.err, sizeof w.err, "%s", errbuf);
+    else for (int t = 0; t < 2; t++) {
+        if (!todo[t]) continue;
+        list_t known = {0};
+        bool have = read_known(TARGETS[t], &known);
+        if (import_target(TARGETS[t], &loaded, &plan, have ? &known : NULL, forced[t] || (have && must_rebuild(TARGETS[t]))) != 0 || write_known(TARGETS[t], &plan) != 0)
+            snprintf(w.err, sizeof w.err, "%s", errbuf);
+        else {
+            write_rebuilt(TARGETS[t]);
+            w.done[t] = true;
+        }
+        list_free(&known);
+    }
+    plan_free(&plan);
+    list_free(&loaded);
+    cJSON_Delete(src);
+    return w;
+}
+
+/* Done by a process that ends: its memory goes with it, and the monitor, that is always there, stays small */
+static work_t in_child(bool with_source, const bool todo[2], const bool forced[2]) {
+    work_t w;
+    int fd[2], status = 0;
+    size_t got = 0;
+    memset(&w, 0, sizeof w);
+    fflush(stdout);
+    if (pipe(fd) != 0) { snprintf(w.err, sizeof w.err, "pipe: %s", strerror(errno)); return w; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fd[0]);
+        srand((unsigned)time(NULL) ^ (unsigned)getpid() << 8);      /* not the same ids of the child before */
+        w = import_all(with_source, todo, forced);
+        fflush(stdout);
+        ssize_t n = write(fd[1], &w, sizeof w);     /* smaller than PIPE_BUF: all at once */
+        _exit(n == (ssize_t)sizeof w ? 0 : 1);
+    }
+    int why = errno;
+    close(fd[1]);
+    while (pid > 0 && got < sizeof w) {
+        ssize_t n = read(fd[0], (char *)&w + got, sizeof w - got);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        got += (size_t)n;
+    }
+    close(fd[0]);
+    if (pid > 0) while (waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+    if (pid < 0 || got < sizeof w) {
+        memset(&w, 0, sizeof w);
+        if (pid < 0) snprintf(w.err, sizeof w.err, "fork: %s", strerror(why));
+        else snprintf(w.err, sizeof w.err, "the import stopped by itself (status %d)", status);
+    }
+    return w;
+}
+
 /* A few stat() calls. Configs and Moonraker are read only after a trigger: Klipper (re)started (its socket is
  * recreated every time), macros.json changed, force requested, or the monitor itself just started. */
 static void tick(void) {
@@ -829,27 +893,14 @@ static void tick(void) {
     }
     if (strcmp(state, "ready")) return;
 
-    cJSON *src = load_source(srcst.there ? source_path : NULL);
-    list_t loaded = {0};
-    plan_t plan = {0};
-    if (!src || loaded_macros(&loaded) != 0 || make_plan(src, &loaded, &plan) != 0) say_error();
-    else for (int t = 0; t < 2; t++) {
-        if (!todo[t]) continue;
-        list_t known = {0};
-        bool have = read_known(TARGETS[t], &known);
-        if (import_target(TARGETS[t], &loaded, &plan, have ? &known : NULL, forced[t] || (have && must_rebuild(TARGETS[t]))) != 0 || write_known(TARGETS[t], &plan) != 0) say_error();
-        else {
-            write_rebuilt(TARGETS[t]);
-            force_path(t, fp, sizeof fp);
-            if (forced[t]) unlink(fp);
-            todo[t] = false;
-        }
-        list_free(&known);
+    work_t w = in_child(srcst.there, todo, forced);
+    for (int t = 0; t < 2; t++) {
+        if (!w.done[t]) continue;
+        force_path(t, fp, sizeof fp);
+        if (forced[t]) unlink(fp);
+        todo[t] = false;
     }
-    plan_free(&plan);
-    list_free(&loaded);
-    cJSON_Delete(src);
-    malloc_trim(0);
+    if (w.err[0]) { snprintf(errbuf, sizeof errbuf, "%s", w.err); say_error(); }
 }
 
 static int daemon_run(void) {
